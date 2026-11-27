@@ -129,6 +129,8 @@ tr:last-child td{border-bottom:0}
 .ocrinfo img{height:52px;border-radius:8px;border:1px solid var(--line);background:#fff;max-width:45%}
 .spin{width:18px;height:18px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--accent);animation:sp 0.8s linear infinite;flex:none}
 @keyframes sp{to{transform:rotate(360deg)}}
+.cropbox{border-radius:14px;overflow:hidden;background:#000;touch-action:none}
+.cropbox canvas{display:block;max-width:100%;max-height:55vh;width:auto;height:auto;margin:0 auto;touch-action:none}
 .toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom, 0px));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:12px 18px;border-radius:14px;font-size:14px;z-index:60;max-width:calc(100% - 32px)}
 .hint{font-size:13px;color:var(--muted);margin:0}
 .foot{font-size:12px;color:var(--muted);text-align:center}
@@ -326,7 +328,7 @@ async function openCam(){
       <button class="btn btn-primary" id="snap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>Capturar</button>
       <button class="btn btn-soft" id="useFile">Tirar foto / galeria</button>
     </div>
-    <p class="hint">Dica: evite reflexo na tela do aparelho e aproxime até o número ocupar o retângulo.</p>`, stopCam);
+    <p class="hint">Dica: evite reflexo, segure o celular reto em frente à tela e aproxime até o número ocupar quase todo o retângulo.</p>`, stopCam);
   wireClose(el);
   el.querySelector('#useFile').onclick = () => $('#fileIn').click();
   const vid = el.querySelector('#vid');
@@ -344,7 +346,7 @@ async function openCam(){
     // recorta a área do retângulo-guia considerando object-fit: cover
     const vw = vid.videoWidth, vh = vid.videoHeight, bw = vid.clientWidth, bh = vid.clientHeight;
     const sc = Math.max(bw/vw, bh/vh), ox = (vw*sc - bw)/2, oy = (vh*sc - bh)/2;
-    const gx = bw*.12, gy = bh*.30, gw = bw*.76, gh = bh*.30;
+    const gx = bw*.06, gy = bh*.26, gw = bw*.88, gh = bh*.38; // um pouco além do guia
     const c = document.createElement('canvas');
     const sx = (gx+ox)/sc, sy = (gy+oy)/sc, sw = gw/sc, sh = gh/sc;
     c.width = Math.round(sw); c.height = Math.round(sh);
@@ -359,7 +361,7 @@ $('#fileIn').onchange = async e => {
   const max = 1600, s = Math.min(1, max / Math.max(img.width, img.height));
   const c = document.createElement('canvas'); c.width = Math.round(img.width*s); c.height = Math.round(img.height*s);
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-  stopCam(); openConfirm({ crop: c, full: true });
+  stopCam(); openCrop(c);
 };
 function loadImg(f){ return new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = URL.createObjectURL(f); }); }
 
@@ -419,18 +421,200 @@ function centerCrop(c){
   const o = document.createElement('canvas'); o.width = c.width*.8; o.height = c.height*.5;
   o.getContext('2d').drawImage(c, c.width*.1, c.height*.25, o.width, o.height, 0, 0, o.width, o.height); return o;
 }
-async function readValue(crop, full){
-  const w = await getWorker();
-  const sources = full ? [centerCrop(crop), crop] : [crop];
-  let best = null, bestImg = null;
-  for (const s of sources) for (const flip of [false, true]){
-    const im = prep(s, flip);
-    const { data } = await w.recognize(im);
-    const c = pick(data);
-    if (c && (!best || c.h*(c.conf+20) > best.h*(best.conf+20))) { best = c; bestImg = im; }
-    if (best && best.conf > 70) return { ...best, img: bestImg };
+
+// ---------- leitor próprio de visor de 7 segmentos ----------
+// Não depende de internet. Binariza, junta os segmentos de cada dígito e verifica quais dos 7 segmentos estão acesos.
+const SEG = { // a b c d e f g
+  '1111110':0,'0110000':1,'1101101':2,'1111001':3,'0110011':4,'1011011':5,'1011111':6,'0011111':6,
+  '1110000':7,'1110010':7,'1111111':8,'1111011':9,'1110011':9 };
+const SEGR = [ // [u0,u1,v0,v1] dentro da caixa do dígito
+  [.3,.7,0,.16],[.72,1,.14,.42],[.72,1,.58,.86],[.3,.7,.84,1],[0,.28,.58,.86],[0,.28,.14,.42],[.3,.7,.42,.58]];
+function grayOf(src, maxW){
+  const s = Math.min(1, maxW / src.width), w = Math.max(1, Math.round(src.width*s)), h = Math.max(1, Math.round(src.height*s));
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(src, 0, 0, w, h);
+  const p = x.getImageData(0, 0, w, h).data, g = new Float32Array(w*h);
+  const g0 = new Float32Array(w*h);
+  for (let i = 0; i < w*h; i++) g0[i] = p[i*4]*.3 + p[i*4+1]*.59 + p[i*4+2]*.11;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){      // suaviza ruído (média 3x3)
+    let t = 0, n = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++){ const yy = y+dy, xx = x+dx; if (yy>=0 && yy<h && xx>=0 && xx<w){ t += g0[yy*w+xx]; n++; } }
+    g[y*w+x] = t/n;
   }
-  return best ? { ...best, img: bestImg } : null;
+  return { g, w, h };
+}
+function binarize({ g, w, h }, mode, dark){
+  const ink = new Uint8Array(w*h);
+  if (mode === 'otsu'){
+    const hist = new Array(256).fill(0); for (const v of g) hist[v|0]++;
+    let sum = 0; for (let i = 0; i < 256; i++) sum += i*hist[i];
+    let sB = 0, wB = 0, best = 0, thr = 128;
+    for (let t = 0; t < 256; t++){ wB += hist[t]; if (!wB) continue; const wF = w*h - wB; if (!wF) break; sB += t*hist[t];
+      const b = wB*wF*((sB/wB) - (sum-sB)/wF)**2; if (b > best){ best = b; thr = t; } }
+    for (let i = 0; i < w*h; i++) ink[i] = dark ? g[i] < thr : g[i] > thr;
+    return ink;
+  }
+  // limiar adaptativo (média local) para luz desigual e reflexos
+  const I = new Float64Array((w+1)*(h+1));
+  for (let y = 0; y < h; y++){ let row = 0; for (let x = 0; x < w; x++){ row += g[y*w+x]; I[(y+1)*(w+1)+x+1] = I[y*(w+1)+x+1] + row; } }
+  const r = Math.max(4, Math.round(Math.min(w, h) * (mode === 'ad1' ? .25 : .12))), C = mode === 'ad1' ? 12 : 8;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){
+    const x0 = Math.max(0, x-r), x1 = Math.min(w, x+r+1), y0 = Math.max(0, y-r), y1 = Math.min(h, y+r+1);
+    const m = (I[y1*(w+1)+x1] - I[y0*(w+1)+x1] - I[y1*(w+1)+x0] + I[y0*(w+1)+x0]) / ((x1-x0)*(y1-y0));
+    ink[y*w+x] = dark ? g[y*w+x] < m - C : g[y*w+x] > m + C;
+  }
+  return ink;
+}
+function components(ink, w, h){
+  const lab = new Int32Array(w*h).fill(-1), comps = [], st = [];
+  for (let i = 0; i < w*h; i++){
+    if (!ink[i] || lab[i] >= 0) continue;
+    const c = { x0: w, y0: h, x1: 0, y1: 0, n: 0 }; lab[i] = comps.length; st.push(i);
+    while (st.length){ const j = st.pop(), x = j % w, y = (j / w) | 0; c.n++;
+      if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
+      for (const k of [j-1, j+1, j-w, j+w]){ if (k < 0 || k >= w*h) continue; if ((k === j-1 && x === 0) || (k === j+1 && x === w-1)) continue;
+        if (ink[k] && lab[k] < 0){ lab[k] = comps.length; st.push(k); } } }
+    comps.push(c);
+  }
+  return comps;
+}
+function ssdDecode(ink, w, h){
+  let cs = components(ink, w, h).filter(c => {
+    const cw = c.x1-c.x0+1, ch = c.y1-c.y0+1;
+    if (c.n < w*h*0.0004 || cw > w*.6 || ch > h*.95) return false;              // ruído ou moldura
+    if (c.x0 === 0 || c.y0 === 0 || c.x1 === w-1 || c.y1 === h-1) return false;   // encostado na borda
+    return true;
+  });
+  // agrupa segmentos do mesmo dígito: sobreposição horizontal e proximidade vertical
+  const par = cs.map((_, i) => i), find = i => par[i] === i ? i : (par[i] = find(par[i]));
+  for (let i = 0; i < cs.length; i++) for (let j = i+1; j < cs.length; j++){
+    const a = cs[i], b = cs[j];
+    const dx = Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1), dy = Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1);
+    const L = Math.max(a.x1-a.x0, a.y1-a.y0, b.x1-b.x0, b.y1-b.y0) + 1;
+    const va = (a.y1-a.y0) > (a.x1-a.x0)*1.5, vb = (b.y1-b.y0) > (b.x1-b.x0)*1.5;
+    const ha = (a.x1-a.x0) > (a.y1-a.y0)*1.5, hb = (b.x1-b.x0) > (b.y1-b.y0)*1.5;
+    let join;
+    if (va && vb) join = dx < 0 && dy < L*0.3;            // dois traços verticais só se empilhados
+    else if (ha && hb) join = false;                        // horizontais se ligam pelos verticais
+    else join = dx < L*0.15 && dy < L*0.2;                 // cantos encostados
+    if (join) par[find(i)] = find(j);   // segmentos vizinhos = mesmo dígito
+  }
+  const groups = {};
+  cs.forEach((c, i) => { const r = find(i), gr = groups[r] ||= { x0: w, y0: h, x1: 0, y1: 0, n: 0 };
+    gr.x0 = Math.min(gr.x0, c.x0); gr.y0 = Math.min(gr.y0, c.y0); gr.x1 = Math.max(gr.x1, c.x1); gr.y1 = Math.max(gr.y1, c.y1); gr.n += c.n; });
+  let gs = Object.values(groups).filter(b => { const bw = b.x1-b.x0+1, bh = b.y1-b.y0+1; return bh > h*0.15 && bw < bh*1.1; });
+  if (!gs.length) return null;
+  // a linha com os maiores dígitos é a glicemia; hora e data costumam ser menores
+  gs.sort((a, b) => (b.y1-b.y0) - (a.y1-a.y0));
+  let best = null;
+  for (const ref of gs.slice(0, 3)){
+    const H = ref.y1-ref.y0+1, cy = (ref.y0+ref.y1)/2;
+    const row = gs.filter(b => (b.y1-b.y0+1) >= H*0.7 && Math.abs((b.y0+b.y1)/2 - cy) < H*0.25).sort((a, b) => a.x0 - b.x0);
+    if (row.length < 2 || row.length > 3) continue;
+    const res = decodeRow(ink, w, row, H);
+    if (res && (!best || res.err < best.err || (res.err === best.err && H > best.H))) best = { ...res, H, boxes: row };
+  }
+  return best;
+}
+function decodeRow(ink, w, row, H){
+  let bestS = null;
+  for (const sh of [0, .08, .15, .22]){                     // inclinação dos dígitos (visor itálico)
+    let digits = '', err = 0, ok = true;
+    for (const b of row){
+      const bw = b.x1-b.x0+1, bh = b.y1-b.y0+1, we = bw - sh*bh;
+      if (bw < bh*0.38){ digits += '1'; continue; }            // "1" é estreito
+      if (we < bh*0.25){ ok = false; break; }
+      const fill = SEGR.map(([u0, u1, v0, v1]) => {
+        let on = 0, n = 0;
+        for (let i = 0; i < 6; i++) for (let j = 0; j < 6; j++){
+          const u = u0 + (u1-u0)*(i+.5)/6, v = v0 + (v1-v0)*(j+.5)/6;
+          const x = Math.round(b.x0 + u*we + sh*(1-v)*bh), y = Math.round(b.y0 + v*(bh-1));
+          n++; if (ink[y*w + Math.min(w-1, Math.max(0, x))]) on++;
+        }
+        return on/n;
+      });
+      const mx = Math.max(...fill), key = fill.map(f => f > Math.max(.22, mx*.45) ? 1 : 0).join('');
+      let d = SEG[key], e = 0;
+      if (d === undefined){ e = 9; for (const [k, v] of Object.entries(SEG)){ let dd = 0; for (let q = 0; q < 7; q++) dd += k[q] !== key[q]; if (dd < e){ e = dd; d = v; } } }
+      if (e > 1){ ok = false; break; }
+      digits += d; err += e;
+    }
+    if (!ok) continue;
+    const v = +digits;
+    if (digits[0] === '0' || v < 20 || v > 600) continue;
+    if (!bestS || err < bestS.err) bestS = { v, err, digits };
+  }
+  return bestS;
+}
+function inkCanvas(ink, w, h){
+  const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
+  const id = x.createImageData(w, h); for (let i = 0; i < w*h; i++){ const v = ink[i] ? 0 : 255; id.data[i*4]=id.data[i*4+1]=id.data[i*4+2]=v; id.data[i*4+3]=255; }
+  x.putImageData(id, 0, 0); return c;
+}
+function readSSD(src){
+  let best = null;
+  for (const maxW of [320, 480]){
+    const gi = grayOf(src, maxW);
+    for (const mode of ['ad1', 'ad2', 'otsu']) for (const dark of [true, false]){
+      const ink = binarize(gi, mode, dark);
+      const r = ssdDecode(ink, gi.w, gi.h);
+      if (r && (!best || r.err < best.err || (r.err === best.err && r.boxes.length > best.boxes.length))) best = { ...r, ink, w: gi.w, h: gi.h };
+      if (best && best.err === 0) return best;
+    }
+  }
+  return best;
+}
+window.GlicoOCR = { readSSD };
+
+async function readValue(crop){
+  // 1) leitor de 7 segmentos (rápido, funciona sem internet)
+  const s = readSSD(crop);
+  if (s && s.err === 0) return { v: s.v, img: inkCanvas(s.ink, s.w, s.h), how: 'ssd' };
+  // 2) Tesseract como segunda opinião
+  let t = null;
+  try {
+    const w = await getWorker();
+    for (const flip of [false, true]){
+      const im = prep(crop, flip);
+      const { data } = await w.recognize(im);
+      const c = pick(data);
+      if (c && (!t || c.conf > t.conf)) t = { ...c, img: im };
+      if (t && t.conf > 75) break;
+    }
+  } catch (e) { if (!s) throw e; }
+  if (s && (!t || t.conf < 60)) return { v: s.v, img: inkCanvas(s.ink, s.w, s.h), how: 'ssd' };
+  return t ? { v: t.v, img: t.img, how: 'tess' } : null;
+}
+
+// ---------- marcar o número na foto ----------
+function openCrop(img){
+  const el = openSheet(`<div class="sheet-h"><h2>Marque o número</h2>${closeBtn}</div>
+    <p class="hint">Arraste o dedo sobre a foto para fazer um retângulo só em volta do valor da glicemia.</p>
+    <div class="cropbox"><canvas id="cropCv"></canvas></div>
+    <div class="row"><button class="btn btn-primary" id="cropGo">Ler este trecho</button><button class="btn btn-soft" id="cropAll">Usar a foto toda</button></div>`);
+  wireClose(el);
+  const cv = el.querySelector('#cropCv'), ctx = cv.getContext('2d');
+  cv.width = img.width; cv.height = img.height;
+  let r = { x: img.width*.15, y: img.height*.3, w: img.width*.7, h: img.height*.3 }, start = null;
+  const draw = () => {
+    ctx.drawImage(img, 0, 0);
+    ctx.fillStyle = 'rgba(0,0,0,.45)';
+    ctx.fillRect(0, 0, cv.width, r.y); ctx.fillRect(0, r.y + r.h, cv.width, cv.height - r.y - r.h);
+    ctx.fillRect(0, r.y, r.x, r.h); ctx.fillRect(r.x + r.w, r.y, cv.width - r.x - r.w, r.h);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = Math.max(3, cv.width/150); ctx.strokeRect(r.x, r.y, r.w, r.h);
+  };
+  draw();
+  const pt = e => { const b = cv.getBoundingClientRect(); return { x: (e.clientX - b.left) * cv.width / b.width, y: (e.clientY - b.top) * cv.height / b.height }; };
+  cv.onpointerdown = e => { cv.setPointerCapture(e.pointerId); start = pt(e); };
+  cv.onpointermove = e => { if (!start) return; const p = pt(e);
+    r = { x: Math.min(start.x, p.x), y: Math.min(start.y, p.y), w: Math.abs(p.x - start.x), h: Math.abs(p.y - start.y) }; draw(); };
+  cv.onpointerup = () => { start = null; if (r.w < 20 || r.h < 20) { r = { x: img.width*.15, y: img.height*.3, w: img.width*.7, h: img.height*.3 }; draw(); } };
+  el.querySelector('#cropGo').onclick = () => {
+    const c = document.createElement('canvas'); c.width = Math.round(r.w); c.height = Math.round(r.h);
+    c.getContext('2d').drawImage(img, r.x, r.y, r.w, r.h, 0, 0, c.width, c.height);
+    openConfirm({ crop: c });
+  };
+  el.querySelector('#cropAll').onclick = () => openConfirm({ crop: img });
 }
 
 // ---------- confirmar / editar ----------
@@ -460,14 +644,14 @@ function wireForm(el, r, isNew){
 }
 function localISO(d){ return `${dayKey(d)}T${hhmm(d)}:${pad(d.getSeconds())}`; }
 
-function openConfirm({ crop, full } = {}){
+function openConfirm({ crop } = {}){
   const r = { ts: localISO(new Date()), tag: guessTag(new Date()) };
   const extra = crop ? `<div class="ocrinfo" id="ocr"><div class="spin"></div><span>Lendo o número da foto…</span></div>` : '';
   const el = openSheet(formHTML(crop ? 'Confirme o valor' : 'Nova leitura', r, extra));
   wireForm(el, r, true);
   const inp = el.querySelector('#fVal');
   if (!crop) { setTimeout(() => inp.focus(), 50); return; }
-  readValue(crop, full).then(res => {
+  readValue(crop).then(res => {
     if (!el.isConnected) return;
     const box = el.querySelector('#ocr');
     if (res){ inp.value = res.v; box.innerHTML = `<img alt="Área lida" src="${res.img.toDataURL('image/png')}"><span>Li <b>${res.v}</b>. Confira com o aparelho e corrija se precisar.</span>`; }
